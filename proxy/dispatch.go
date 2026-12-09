@@ -3,7 +3,6 @@ package proxy
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -31,27 +30,48 @@ func (s *server) named(kind, name string) (*routing, string) {
 func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		ss := req.GetSession().(*mcp.ServerSession)
+		var call incomingCall
+		var correlation string
+		if extra := req.GetExtra(); extra != nil {
+			correlation = extra.Header.Get(requestHeader)
+			if current, ok := s.requests.Load(correlation); ok {
+				call = current.(incomingCall)
+			}
+		}
+		cred := call.credential
 		switch method {
+		case "initialize":
+			result, err := next(ctx, method, req)
+			if s.oauth != nil && err == nil && cred.token != "" {
+				s.links(ss, cred)
+			}
+			return result, err
 		case "tools/list", "prompts/list", "resources/list", "resources/templates/list", "tools/call", "prompts/get", "resources/read":
 		case "resources/subscribe", "resources/unsubscribe", "subscriptions/listen", "completion/complete", "logging/setLevel":
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "método MCP no implementado"}
 		default:
 			return next(ctx, method, req)
 		}
-		links := s.links(ss)
+		if s.oauth != nil && cred.token == "" {
+			return nil, &jsonrpc.Error{Code: -32003, Message: "acceso denegado"}
+		}
+		links := s.links(ss, cred)
 		if links == nil {
 			return nil, context.Canceled
 		}
-		ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-		defer cancel()
-		var call incomingCall
-		if extra := req.GetExtra(); extra != nil {
-			if current, ok := s.requests.Load(extra.Header.Get(requestHeader)); ok {
-				call = current.(incomingCall)
-				stop := context.AfterFunc(call.ctx, cancel)
-				defer stop()
-			}
+		deadline := time.Now().Add(requestTimeout)
+		if cred.token != "" && cred.expires.Before(deadline) {
+			deadline = cred.expires
 		}
+		ctx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		if call.ctx != nil {
+			stop := context.AfterFunc(call.ctx, cancel)
+			defer stop()
+		}
+		ctx = context.WithValue(ctx, credentialKey{}, cred)
+		ctx = context.WithValue(ctx, correlationKey{}, correlation)
+
 		switch method {
 		case "tools/list":
 			if params, _ := req.GetParams().(*mcp.ListToolsParams); params != nil && params.Cursor != "" {
@@ -82,7 +102,7 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 			if p == nil {
 				return nil, invalidOperation()
 			}
-			result, err := useUpstream(ctx, links, p, func(cs *mcp.ClientSession) (*mcp.CallToolResult, error) {
+			result, err := useUpstream(ctx, links, p, method, func(cs *mcp.ClientSession) (*mcp.CallToolResult, error) {
 				var params mcp.CallToolParams
 				params.Name, params.Meta = name, args.Meta
 				if len(args.Arguments) > 0 {
@@ -111,7 +131,7 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 			params := *args
 			params.Name = name
-			result, err := useUpstream(ctx, links, p, func(cs *mcp.ClientSession) (*mcp.GetPromptResult, error) {
+			result, err := useUpstream(ctx, links, p, method, func(cs *mcp.ClientSession) (*mcp.GetPromptResult, error) {
 				promptCtx := ctx
 				if call.promptArgs != nil {
 					promptCtx = context.WithValue(ctx, promptArgsKey{}, call.promptArgs)
@@ -146,7 +166,7 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 			params := *args
 			params.URI = uri
-			result, err := useUpstream(ctx, links, p, func(cs *mcp.ClientSession) (*mcp.ReadResourceResult, error) { return cs.ReadResource(ctx, &params) })
+			result, err := useUpstream(ctx, links, p, method, func(cs *mcp.ClientSession) (*mcp.ReadResourceResult, error) { return cs.ReadResource(ctx, &params) })
 			if err != nil {
 				return nil, upstreamError(p.Prefix, method, err)
 			}
@@ -225,12 +245,11 @@ func merged[T any](ctx context.Context, s *server, links *clientLinks, method st
 				remaining := 1 + (len(s.projects)-1-i)/workers
 				budget := min(5*time.Second, time.Until(deadline)/time.Duration(remaining+1))
 				projectCtx, cancel := context.WithTimeout(ctx, budget)
-				items, err := useUpstream(projectCtx, links, p, func(cs *mcp.ClientSession) ([]T, error) {
+				items, err := useUpstream(projectCtx, links, p, method, func(cs *mcp.ClientSession) ([]T, error) {
 					return list(projectCtx, cs, p)
 				})
 				cancel()
 				if err != nil {
-					slog.WarnContext(ctx, "proyecto MCP degradado", "proyecto", p.Prefix, "método", method)
 					continue
 				}
 				perProject[i] = items

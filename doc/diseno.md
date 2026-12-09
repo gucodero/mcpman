@@ -51,7 +51,7 @@ indica código, proyecto y campo u operación. El CLI devuelve 0 en éxito,
 
 | Código | Motivo |
 |---|---|
-| MP001 | Manifiesto o destino inválido, o variable sin resolver al arrancar |
+| MP001 | Manifiesto, destino o configuración OAuth inválidos, o variable sin resolver al arrancar |
 | MP002 | Fuente, paquete o versión efectiva de netman no resoluble |
 | MP003 | Fallo de inspección, con diagnóstico netman preservado y saneado |
 | MP004 | Catálogo incompatible, operación inválida o colisión |
@@ -171,15 +171,18 @@ Mantener una sesión upstream perezosa por sesión del cliente, proyecto
 y credencial validada. En cada salto negociar `initialize` y
 capacidades, enviar `initialized`, y usar el ID de sesión y la versión
 negociada de ese salto. Aislar IDs, streams y cursores entre actores y
-tenants. Renovar las sesiones de salida si cambia la credencial.
-Cerrar al expirar o terminar la sesión y al apagar el proxy. Un 404 de
-sesión invalida ese enlace y permite reiniciar en la siguiente llamada.
+tenants. Renovar las sesiones de salida si cambia la credencial. La
+sesión del cliente se liga al principal (emisor, actor, tenant) y
+conserva su ID al renovar el token. La huella del token distingue los
+enlaces upstream. Cerrar los enlaces al terminar la sesión del cliente
+o al apagar el proxy. Un 404 de sesión invalida ese enlace y permite
+reiniciar en la siguiente llamada.
 
 Propagar el contexto de cancelación del cliente y, si corresponde, la
 notificación MCP con el ID del salto upstream. Acotar concurrencia y
 tamaño por proyecto, limitar el fan-out y aplicar plazos por conexión,
-listado y llamada dentro del plazo global. Los streams SSE tienen su
-propio ciclo de vida y vencen a más tardar con la credencial.
+listado y llamada dentro del plazo global. Cada petición y stream SSE vence a más
+tardar con el token que lo autorizó.
 
 Si un upstream anuncia `listChanged`, consumir sus avisos por la sesión,
 invalidar el listado afectado y enviar al cliente la notificación MCP
@@ -191,6 +194,12 @@ iniciadas por el servidor quedan fuera de la primera versión.
 [Transporte MCP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
 
 ## 4. Autorización y frontera de confianza
+
+El binario generado lee OAuth de `MCPMAN_OAUTH_*` al arrancar. Admite
+JWKS con algoritmos RSA explícitos o introspección autenticada por
+petición. La [configuración](../README.md#ejecutar-con-oauth)
+se valida antes de escuchar. En producción se exige OAuth y destinos
+HTTPS. El frontal público termina TLS y conserva las rutas.
 
 El proxy publica la URL HTTPS canónica de su montaje como `resource`,
 por ejemplo `https://mcp.example.com/mcp`. Sirve Protected Resource
@@ -210,7 +219,8 @@ canónico compartido, identidad y tenant cuando se requiere, expiración
 y vigencia temporal, y scopes de entrada. Verificar firma con claves
 del emisor y algoritmos permitidos, o introspección autenticada que
 confirme esos datos. Fallar cerrado. Verificar la pertenencia de la
-sesión al principal. Enviar el mismo token solo por `Authorization`
+sesión al principal (emisor, actor, tenant) antes de consultar proyectos.
+Enviar el mismo token solo por `Authorization`
 a los MCP internos autorizados para ese recurso, en cada petición
 del salto. Cada proyecto repite la verificación y aplica su
 `Authorize` actual para descubrir y ejecutar operaciones. El proxy
@@ -247,8 +257,10 @@ distinto, emitido para ese upstream y restringido al usuario.
 Registrar proyecto, método, duración, ID de correlación y resultado.
 Excluir tokens, cabeceras, IDs de sesión, argumentos, respuestas y
 URIs que incluyan datos del usuario de logs y trazas. Limitar duración
-y retención de sesiones y credenciales. Una credencial revocada o
-expirada pierde acceso también a los listados.
+y retención de sesiones y credenciales. Cada petición, incluidos los
+listados, vuelve a verificar el token. Con JWKS, la revocación individual
+surte efecto al expirar el token. Se recomiendan tokens de corta duración.
+Con introspección, un token inactivo recibe 401 en la siguiente petición.
 
 ## 5. Trabajo en netman
 

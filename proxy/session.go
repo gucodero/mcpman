@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,9 @@ type clientLinks struct {
 	mu     sync.Mutex
 	closed bool
 	links  map[string]*upstream
+
+	deleteMu      sync.Mutex
+	deleteRequest *deleteRequest
 }
 
 type upstream struct {
@@ -27,10 +31,15 @@ type upstream struct {
 }
 
 // upstreamHTTP tracks status without exposing upstream bodies or session IDs.
+type correlationKey struct{}
+
 type upstreamHTTP struct {
-	base     http.RoundTripper
-	expired  atomic.Bool
-	deadline atomic.Pointer[time.Time]
+	endpoint          string
+	credential        atomic.Pointer[credential]
+	cleanupCredential atomic.Pointer[credential]
+	base              http.RoundTripper
+	expired           atomic.Bool
+	deadline          atomic.Pointer[time.Time]
 }
 
 type denied struct{}
@@ -38,6 +47,22 @@ type denied struct{}
 func (denied) Error() string { return "acceso denegado" }
 
 func (t *upstreamHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.String() != t.endpoint {
+		return nil, errors.New("destino MCP inesperado")
+	}
+	cred := t.credential.Load()
+	if req.Method == http.MethodDelete {
+		if cleanup := t.cleanupCredential.Load(); cleanup != nil {
+			cred = cleanup
+		}
+	}
+	if cred.token != "" {
+		if !time.Now().Before(cred.expires) {
+			return nil, denied{}
+		}
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+cred.token)
+	}
 	if args, ok := req.Context().Value(promptArgsKey{}).(json.RawMessage); ok && req.Method == http.MethodPost {
 		req = req.Clone(req.Context())
 		if err := restorePromptArguments(req, args); err != nil {
@@ -63,6 +88,10 @@ func (t *upstreamHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		_ = resp.Body.Close()
 		return nil, denied{}
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_ = resp.Body.Close()
+		return nil, errors.New("redirección MCP rechazada")
 	}
 	resp.Body = http.MaxBytesReader(nil, resp.Body, 8<<20)
 	return resp, nil
@@ -96,6 +125,11 @@ func (u *upstream) reset() {
 }
 
 func (l *clientLinks) close() {
+	l.deleteMu.Lock()
+	request := l.deleteRequest
+	l.deleteRequest = nil
+	l.deleteMu.Unlock()
+
 	l.mu.Lock()
 	l.closed = true
 	links := l.links
@@ -105,13 +139,32 @@ func (l *clientLinks) close() {
 		wg.Go(func() {
 			link.gate <- struct{}{}
 			defer func() { <-link.gate }()
+			if request != nil && link.transport != nil {
+				link.transport.cleanupCredential.Store(&request.credential)
+				link.transport.deadline.Store(&request.deadline)
+			}
 			link.reset()
 		})
 	}
 	wg.Wait()
 }
 
-func useUpstream[T any](ctx context.Context, l *clientLinks, p *routing, f func(*mcp.ClientSession) (T, error)) (out T, err error) {
+func useUpstream[T any](ctx context.Context, l *clientLinks, p *routing, method string, f func(*mcp.ClientSession) (T, error)) (out T, err error) {
+	start := time.Now()
+	defer func() {
+		outcome := "éxito"
+		if err != nil {
+			outcome = "fallo"
+			var denial denied
+			var wire *jsonrpc.Error
+			if errors.As(err, &denial) || errors.As(err, &wire) && wire.Code == -32003 {
+				outcome = "denegado"
+			}
+		}
+		correlation, _ := ctx.Value(correlationKey{}).(string)
+		slog.InfoContext(ctx, "salto MCP", "proyecto", p.Prefix, "método", method,
+			"duración", time.Since(start), "correlación", correlation, "resultado", outcome)
+	}()
 	u := l.link(p.Prefix)
 	if u == nil {
 		return out, context.Canceled
@@ -131,15 +184,27 @@ func useUpstream[T any](ctx context.Context, l *clientLinks, p *routing, f func(
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
+	cred, _ := ctx.Value(credentialKey{}).(credential)
+	if u.transport != nil {
+		if u.transport.credential.Load().digest != cred.digest {
+			// The session belongs to the same principal. Use the current
+			// bearer for the SDK's DELETE before negotiating a new link.
+			u.transport.cleanupCredential.Store(&cred)
+			if deadline, ok := ctx.Deadline(); ok {
+				u.transport.deadline.Store(&deadline)
+			}
+			u.reset()
+		} else {
+			u.transport.credential.Store(&cred)
+		}
+	}
 	if u.transport == nil {
 		base := p.transport
 		if base == nil {
-			transport := http.DefaultTransport.(*http.Transport).Clone()
-			transport.Proxy = nil
-			transport.ResponseHeaderTimeout = 10 * time.Second
-			base = transport
+			base = newHTTPTransport()
 		}
-		u.transport = &upstreamHTTP{base: base}
+		u.transport = &upstreamHTTP{base: base, endpoint: p.endpoint}
+		u.transport.credential.Store(&cred)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		transport := u.transport
@@ -148,10 +213,7 @@ func useUpstream[T any](ctx context.Context, l *clientLinks, p *routing, f func(
 	}
 	if u.session == nil {
 		client := mcp.NewClient(implementation, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}})
-		httpClient := &http.Client{
-			Transport: u.transport, Timeout: requestTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+		httpClient := restrictedHTTP(u.transport)
 		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint: p.endpoint, HTTPClient: httpClient, MaxRetries: -1, DisableStandaloneSSE: true,
 		}, &mcp.ClientSessionOptions{ProtocolVersion: protocolVersion})
