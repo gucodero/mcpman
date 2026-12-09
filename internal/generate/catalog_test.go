@@ -46,7 +46,7 @@ func TestCatalog(t *testing.T) {
 func TestWrappedURI(t *testing.T) {
 	raw := "a+b://EXAMPLE/%66acturas/{id}?vista=%63orta"
 	got, err := wrapURI("pedidos", raw, true)
-	if err != nil || got != "mcpman+pedidos+"+raw {
+	if err != nil || got != "mcpman+pedidos+a+b://EXAMPLE/%66acturas/{id}?vista=%63orta" {
 		t.Fatalf("wrapURI = %q, %v", got, err)
 	}
 	template, err := mcpuri.Parse(got, true)

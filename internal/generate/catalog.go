@@ -8,9 +8,9 @@ import (
 	"net/url"
 	"path"
 	"reflect"
-	"regexp"
 	"strings"
 
+	"github.com/gucodero/mcpman/internal/contract"
 	"github.com/gucodero/mcpman/internal/mcpuri"
 )
 
@@ -38,8 +38,6 @@ type argument struct {
 	Name     string `json:"name"`
 	Required bool   `json:"required"`
 }
-
-var namePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
 // readCatalog validates the contract without re-encoding the inspector output.
 func readCatalog(data []byte, modulePath, pkg, prefix string) (catalog, error) {
@@ -79,8 +77,8 @@ func readCatalog(data []byte, modulePath, pkg, prefix string) (catalog, error) {
 		ids[id] = true
 		switch op.Kind {
 		case "tool", "prompt":
-			public := prefix + "__" + op.Name
-			if !namePattern.MatchString(op.Name) || !namePattern.MatchString(public) || op.URI != "" || op.MIME != "" {
+			public := contract.PublicName(prefix, op.Name)
+			if !contract.ValidName(prefix, op.Name) || op.URI != "" || op.MIME != "" {
 				return bad("invalid MCP name after prefixing or unexpected URI or MIME type")
 			}
 			if op.Kind == "tool" && op.InputSchema == nil {
@@ -144,13 +142,13 @@ func validMount(s string) bool {
 }
 
 func wrapURI(prefix, raw string, template bool) (string, error) {
-	if !prefixPattern.MatchString(prefix) {
+	if !contract.ValidPrefix(prefix) {
 		return "", fmt.Errorf("invalid URI prefix %q", prefix)
 	}
 	if _, err := mcpuri.Parse(raw, template); err != nil {
 		return "", err
 	}
-	return "mcpman+" + prefix + "+" + raw, nil
+	return contract.PublicURI(prefix, raw), nil
 }
 
 // scanCatalogValue checks object members before typed decoding can discard duplicates.

@@ -1,0 +1,96 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const requestHeader = "Mcpman-Request"
+
+type incomingCall struct {
+	ctx        context.Context
+	promptArgs json.RawMessage
+}
+
+type promptArgsKey struct{}
+
+// Track the HTTP lifetime separately because the SDK detaches legacy sessions
+// from each POST. The private header only links the SDK request to local state.
+func (s *server) servePost(w http.ResponseWriter, r *http.Request, transport http.Handler) {
+	body := http.MaxBytesReader(w, r.Body, mcp.DefaultMaxRequestBodyBytes)
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil {
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			http.Error(w, "petición MCP demasiado grande", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "no se pudo leer la petición MCP", http.StatusBadRequest)
+		}
+		return
+	}
+	call := incomingCall{ctx: r.Context()}
+	// Netman structs can accept JSON values that the SDK's prompt argument
+	// decoder cannot represent. Retain them and restore them on the next hop.
+	message, _ := jsonrpc.DecodeMessage(data)
+	if req, ok := message.(*jsonrpc.Request); ok && req.Method == "prompts/get" {
+		var params map[string]json.RawMessage
+		if json.Unmarshal(req.Params, &params) == nil {
+			if args := params["arguments"]; args != nil {
+				call.promptArgs = args
+				params["arguments"] = json.RawMessage("{}")
+				req.Params, _ = json.Marshal(params)
+				data, _ = jsonrpc.EncodeMessage(req)
+			}
+		}
+	}
+	id := rand.Text()
+	s.requests.Store(id, call)
+	defer s.requests.Delete(id)
+	r.Header.Set(requestHeader, id)
+	setBody(r, data)
+	transport.ServeHTTP(w, r)
+}
+
+func setBody(r *http.Request, data []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	r.ContentLength = int64(len(data))
+	r.GetBody = nil
+}
+
+func restorePromptArguments(r *http.Request, args json.RawMessage) error {
+	data, err := io.ReadAll(r.Body)
+	r.Body.Close()
+	if err != nil {
+		return err
+	}
+	message, err := jsonrpc.DecodeMessage(data)
+	if err != nil {
+		return err
+	}
+	if req, ok := message.(*jsonrpc.Request); ok && req.Method == "prompts/get" {
+		var params map[string]json.RawMessage
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return err
+		}
+		params["arguments"] = args
+		req.Params, err = json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		data, err = jsonrpc.EncodeMessage(req)
+		if err != nil {
+			return err
+		}
+	}
+	setBody(r, data)
+	return nil
+}

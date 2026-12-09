@@ -28,3 +28,29 @@ func TestHostCase(t *testing.T) {
 		t.Errorf("Match = %v, %t", args, ok)
 	}
 }
+
+// These fixtures exercise netman v0.13.0's canonical escaping on concrete URIs.
+func TestCanonicalConcreteNetmanParity(t *testing.T) {
+	uri, err := Parse("DEMO+data://HOST/%66acturas/caf%c3%a9%25?view=%73hort", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := uri.Canonical(); got != "demo+data://host/facturas/caf%C3%A9%25?view=%73hort" {
+		t.Fatalf("Canonical() = %q", got)
+	}
+}
+
+func TestCanonicalTemplatePreservesVariables(t *testing.T) {
+	for _, test := range []struct{ raw, want string }{
+		{"DEMO+data://HOST/%66acturas/{id}?view=%73hort", "demo+data://host/facturas/{id}?view=%73hort"},
+		{"DEMO+data://HOST/%66acturas/%7bid%7d?view=%73hort", "demo+data://host/facturas/%7Bid%7D?view=%73hort"},
+	} {
+		uri, err := Parse(test.raw, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := uri.Canonical(); got != test.want {
+			t.Errorf("Canonical(%q) = %q, want %q", test.raw, got, test.want)
+		}
+	}
+}
