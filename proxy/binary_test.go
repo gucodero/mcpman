@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/gucodero/mcpman/internal/generate"
 )
 
@@ -38,6 +40,29 @@ func fixedProxy(t *testing.T) (string, string) {
 			t.Fatal(err)
 		}
 	}
+	// Go on macOS uses the system keychain by default. Install the test root
+	// only in this fixture binary, without modifying system trust.
+	file("cmd/mcp/test_trust.go", `package main
+import (
+	"crypto/x509"
+	"os"
+)
+func init() {
+	path := os.Getenv("MCPMAN_TEST_ROOT")
+	if path == "" {
+		return
+	}
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		panic("certificado de prueba inválido")
+	}
+	x509.SetFallbackRoots(roots)
+}
+`)
 	file("app/go.mod", `module example.com/app
 go 1.26.0
 require github.com/gucodero/netman v0.13.0
@@ -113,6 +138,8 @@ func TestGeneratedBinary(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a Go module and uses loopback listeners")
 	}
+	clearOAuthEnv(t)
+	t.Setenv("MCPMAN_TEST_ROOT", "")
 	dir, binary := fixedProxy(t)
 	for _, bad := range [][]string{nil, {"-pruebas-locales", "-listen", "0.0.0.0:0"}, {"-pruebas-locales"}} {
 		cmd := exec.CommandContext(t.Context(), binary, bad...)
@@ -126,52 +153,102 @@ func TestGeneratedBinary(t *testing.T) {
 	t.Run("StreamableHTTP", func(t *testing.T) {
 		alpha, beta := testUpstream("alpha"), testUpstream("beta")
 		a, b := localServer(t, alpha.handler), localServer(t, beta.handler)
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, binary, "-pruebas-locales", "-listen", "127.0.0.1:0")
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "ALPHA_MCP_URL="+a.URL, "BETA_MCP_URL="+b.URL)
-		stderr, err := cmd.StderrPipe()
+		base, stop := startGenerated(t, dir, binary, []string{"ALPHA_MCP_URL=" + a.URL, "BETA_MCP_URL=" + b.URL}, "-pruebas-locales")
+		assertDispatch(t, connect(t, base+"/mcp", nil))
+		stop()
+		if alpha.deletes.Load() != 1 || beta.deletes.Load() != 1 {
+			t.Fatalf("cierre de sesiones upstream: %d, %d", alpha.deletes.Load(), beta.deletes.Load())
+		}
+	})
+	t.Run("OAuth", func(t *testing.T) {
+		i := oauthIssuer(t, true)
+		token := i.sign(t, i.claims(), "at+jwt", jwt.SigningMethodRS256, i.key)
+		alpha, beta := testUpstream("alpha"), testUpstream("beta")
+		verifier := i.mount(t)
+		a := oauthTLSServer(t, verifier.protect(alpha.handler))
+		b := oauthTLSServer(t, verifier.protect(beta.handler))
+		root := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: a.Certificate().Raw})
+		rootFile := filepath.Join(dir, "test-root.pem")
+		if err := os.WriteFile(rootFile, root, 0600); err != nil {
+			t.Fatal(err)
+		}
+		base, stop := startGenerated(t, dir, binary, []string{
+			"GODEBUG=x509usefallbackroots=1", "MCPMAN_TEST_ROOT=" + rootFile,
+			"ALPHA_MCP_URL=" + a.URL + "/mcp", "BETA_MCP_URL=" + b.URL + "/mcp",
+			"MCPMAN_OAUTH_RESOURCE=" + testResource, "MCPMAN_OAUTH_ISSUER=" + i.url,
+			"MCPMAN_OAUTH_JWKS_URL=" + i.url + "/jwks", "MCPMAN_OAUTH_ALGORITHMS=RS256",
+			"MCPMAN_OAUTH_SCOPES=tools", "MCPMAN_OAUTH_REQUIRE_TENANT=true",
+		})
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Get(base + "/proxy/mcp")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(resp.Header.Get("WWW-Authenticate"), metadataRoot+"/proxy/mcp") {
+			t.Fatalf("desafío OAuth del binario: HTTP %d", resp.StatusCode)
 		}
-		defer func() {
-			cancel()
+		client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			r = r.Clone(r.Context())
+			r.Header.Set("Authorization", "Bearer "+token)
+			return http.DefaultTransport.RoundTrip(r)
+		})
+		cs := connect(t, base+"/proxy/mcp", client)
+		tools, err := cs.ListTools(t.Context(), nil)
+		if err != nil || len(tools.Tools) != 2 {
+			t.Fatalf("listado OAuth del binario: %v, %v", tools, err)
+		}
+		stop()
+	})
+}
+
+func startGenerated(t *testing.T, dir, binary string, env []string, args ...string) (string, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	cmd := exec.CommandContext(ctx, binary, append(args, "-listen", "127.0.0.1:0")...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		if cmd.ProcessState == nil {
 			_ = cmd.Wait()
-		}()
-		endpoint := make(chan string, 1)
-		go func() {
-			defer close(endpoint)
-			scan := bufio.NewScanner(stderr)
-			for scan.Scan() {
-				line := scan.Text()
-				if _, after, ok := strings.Cut(line, "dirección="); ok {
-					addr, _, _ := strings.Cut(after, " ")
-					endpoint <- "http://" + addr + "/mcp"
-				}
+		}
+	})
+	endpoint := make(chan string, 1)
+	go func() {
+		defer close(endpoint)
+		scan := bufio.NewScanner(stderr)
+		for scan.Scan() {
+			if _, after, ok := strings.Cut(scan.Text(), "dirección="); ok {
+				addr, _, _ := strings.Cut(after, " ")
+				endpoint <- "http://" + addr
 			}
-		}()
-		select {
-		case url := <-endpoint:
-			if url == "" {
-				t.Fatal("el binario terminó antes de abrir el listener")
-			}
-			cs := connect(t, url, nil)
-			assertDispatch(t, cs)
+		}
+	}()
+	select {
+	case base := <-endpoint:
+		if base == "" {
+			t.Fatal("el binario terminó antes de abrir el listener")
+		}
+		return base, func() {
 			if err := cmd.Process.Signal(os.Interrupt); err != nil {
 				t.Fatal(err)
 			}
 			if err := cmd.Wait(); err != nil {
 				t.Fatalf("apagado del proxy: %v", err)
 			}
-			if alpha.deletes.Load() != 1 || beta.deletes.Load() != 1 {
-				t.Fatalf("cierre de sesiones upstream: %d, %d", alpha.deletes.Load(), beta.deletes.Load())
-			}
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
 		}
-	})
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+		return "", nil
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -17,14 +18,43 @@ const requestHeader = "Mcpman-Request"
 
 type incomingCall struct {
 	ctx        context.Context
+	credential credential
 	promptArgs json.RawMessage
 }
 
 type promptArgsKey struct{}
 
+type deleteResponse struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *deleteResponse) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (l *clientLinks) serveDelete(w http.ResponseWriter, r *http.Request, transport http.Handler, cred credential) {
+	// The watcher can wake as soon as the SDK closes the session. Wait
+	// for the SDK's decision before choosing how to close the links.
+	l.deleteMu.Lock()
+	defer l.deleteMu.Unlock()
+	response := &deleteResponse{ResponseWriter: w}
+	transport.ServeHTTP(response, r)
+	if response.status == http.StatusNoContent {
+		deadline, _ := r.Context().Deadline()
+		l.deleteRequest = &deleteRequest{credential: cred, deadline: deadline}
+	}
+}
+
+type deleteRequest struct {
+	credential credential
+	deadline   time.Time
+}
+
 // Track the HTTP lifetime separately because the SDK detaches legacy sessions
 // from each POST. The private header only links the SDK request to local state.
-func (s *server) servePost(w http.ResponseWriter, r *http.Request, transport http.Handler) {
+func (s *server) servePost(w http.ResponseWriter, r *http.Request, transport http.Handler, cred credential) {
 	body := http.MaxBytesReader(w, r.Body, mcp.DefaultMaxRequestBodyBytes)
 	defer body.Close()
 	data, err := io.ReadAll(body)
@@ -37,7 +67,7 @@ func (s *server) servePost(w http.ResponseWriter, r *http.Request, transport htt
 		}
 		return
 	}
-	call := incomingCall{ctx: r.Context()}
+	call := incomingCall{ctx: r.Context(), credential: cred}
 	// Netman structs can accept JSON values that the SDK's prompt argument
 	// decoder cannot represent. Retain them and restore them on the next hop.
 	message, _ := jsonrpc.DecodeMessage(data)

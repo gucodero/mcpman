@@ -1,4 +1,4 @@
-// Package proxy serves a fixed catalog over MCP Streamable HTTP in local test mode.
+// Package proxy serves a fixed catalog over MCP Streamable HTTP.
 package proxy
 
 import (
@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -35,19 +36,30 @@ type server struct {
 	clients  map[*mcp.ServerSession]*clientLinks
 	watchers sync.WaitGroup
 	requests sync.Map
+	oauth    *oauthMount
+	bindings map[string]sessionBinding
+}
+
+type sessionBinding struct {
+	principal principal
+	links     *clientLinks
 }
 
 func newServer(projects []Project, endpoints map[string]string) (*server, error) {
 	if len(projects) != len(endpoints) {
 		return nil, fmt.Errorf("MP005: los proyectos del manifiesto difieren del lock")
 	}
-	s := &server{byPrefix: map[string]*routing{}, clients: map[*mcp.ServerSession]*clientLinks{}}
+	s := &server{byPrefix: map[string]*routing{}, clients: map[*mcp.ServerSession]*clientLinks{}, bindings: make(map[string]sessionBinding)}
 	for _, project := range projects {
 		endpoint := endpoints[project.Prefix]
 		if endpoint == "" {
 			return nil, fmt.Errorf("MP005: falta el proyecto %q en el manifiesto", project.Prefix)
 		}
-		p, err := index(project, endpoint)
+		parsed, err := url.Parse(endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("MP001: proyecto %q: url inválida", project.Prefix)
+		}
+		p, err := index(project, parsed.String())
 		if err != nil {
 			return nil, err
 		}
@@ -72,23 +84,60 @@ func newServer(projects []Project, endpoints map[string]string) (*server, error)
 }
 
 func (s *server) handler() http.Handler {
+	mount := "/mcp"
+	if s.oauth != nil {
+		mount = s.oauth.path
+	}
 	transport := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.protocol }, &mcp.StreamableHTTPOptions{
 		JSONResponse: true, SessionTimeout: 15 * time.Minute,
+		DisableLocalhostProtection: s.oauth != nil,
 	})
-	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/mcp" {
-			http.NotFound(w, r)
-			return
+	var mcpHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var cred credential
+		var links *clientLinks
+		if s.oauth != nil {
+			cred = requestCredential(r)
+			if id := r.Header.Get("Mcp-Session-Id"); id != "" {
+				s.mu.Lock()
+				binding, exists := s.bindings[id]
+				s.mu.Unlock()
+				if !exists || binding.principal != cred.principal {
+					http.NotFound(w, r)
+					return
+				}
+				links = binding.links
+			}
+			ctx, cancel := context.WithDeadline(r.Context(), cred.expires)
+			defer cancel()
+			r = r.WithContext(ctx)
+			r.Header.Del("Authorization")
 		}
 		if r.Method == http.MethodPost {
-			s.servePost(w, r, transport)
+			s.servePost(w, r, transport, cred)
+			return
+		}
+		if r.Method == http.MethodDelete && links != nil {
+			links.serveDelete(w, r, transport, cred)
 			return
 		}
 		transport.ServeHTTP(w, r)
+	})
+	if s.oauth != nil {
+		mcpHandler = s.oauth.protect(mcpHandler)
+	}
+	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case s.oauth != nil && r.URL.Path == s.oauth.metadataURL.Path:
+			s.oauth.metadata.ServeHTTP(w, r)
+		case r.URL.Path == mount:
+			mcpHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 }
 
-func (s *server) links(ss *mcp.ServerSession) *clientLinks {
+func (s *server) links(ss *mcp.ServerSession, cred credential) *clientLinks {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -99,10 +148,16 @@ func (s *server) links(ss *mcp.ServerSession) *clientLinks {
 	}
 	links := &clientLinks{links: make(map[string]*upstream)}
 	s.clients[ss] = links
+	if s.oauth != nil {
+		s.bindings[ss.ID()] = sessionBinding{principal: cred.principal, links: links}
+	}
 	s.watchers.Add(1)
 	go func() {
 		defer s.watchers.Done()
 		_ = ss.Wait()
+		s.mu.Lock()
+		delete(s.bindings, ss.ID())
+		s.mu.Unlock()
 		links.close()
 		s.mu.Lock()
 		delete(s.clients, ss)
@@ -124,8 +179,8 @@ func (s *server) close() {
 // Main runs the generated proxy and returns its exit status.
 func Main(args []string, files fs.FS, projects []Project) int {
 	flags := flag.NewFlagSet("proxy MCP", flag.ContinueOnError)
-	local := flags.Bool("pruebas-locales", false, "habilita el modo de pruebas sin OAuth")
-	addr := flags.String("listen", "127.0.0.1:8080", "dirección loopback de escucha")
+	local := flags.Bool("pruebas-locales", false, "limita la escucha a loopback y permite pruebas sin OAuth")
+	addr := flags.String("listen", "127.0.0.1:8080", "dirección de escucha")
 	dir := flags.String("dir", ".", "directorio de mcpman.yaml")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -134,17 +189,37 @@ func Main(args []string, files fs.FS, projects []Project) int {
 		return 2
 	}
 	fail := func(code int, err error) int { fmt.Fprintln(os.Stderr, err); return code }
-	if !*local || flags.NArg() != 0 {
-		return fail(2, fmt.Errorf("MP001: se requiere -pruebas-locales para ejecutar el proxy sin OAuth"))
+	if flags.NArg() != 0 {
+		return fail(2, fmt.Errorf("MP001: argumentos inesperados"))
 	}
 	host, port, err := net.SplitHostPort(*addr)
 	_, portErr := strconv.ParseUint(port, 10, 16)
-	if err != nil || portErr != nil || !generate.IsLoopback(host) {
-		return fail(2, fmt.Errorf("MP001: -listen requiere una dirección IP loopback con puerto"))
+	if err != nil || portErr != nil || *local && !generate.IsLoopback(host) {
+		return fail(2, fmt.Errorf("MP001: -listen requiere una dirección con puerto (IP loopback en pruebas locales)"))
 	}
 	endpoints, err := generate.Endpoints(*dir)
 	if err != nil {
 		return fail(2, err)
+	}
+	var oauth *oauthMount
+	cfg, err := oauthFromEnv()
+	if err != nil {
+		return fail(2, err)
+	}
+	if cfg != nil {
+		oauth, err = buildOAuth(*cfg)
+		if err != nil {
+			return fail(2, err)
+		}
+	} else if !*local {
+		return fail(2, fmt.Errorf("MP001: se requiere OAuth fuera del modo de pruebas locales"))
+	}
+	if !*local {
+		for prefix, endpoint := range endpoints {
+			if parsed, _ := url.Parse(endpoint); parsed.Scheme != "https" {
+				return fail(2, fmt.Errorf("MP001: proyecto %q: url requiere HTTPS", prefix))
+			}
+		}
 	}
 	if err := verify(files, projects); err != nil {
 		return fail(1, err)
@@ -153,13 +228,14 @@ func Main(args []string, files fs.FS, projects []Project) int {
 	if err != nil {
 		return fail(1, err)
 	}
+	s.oauth = oauth
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return fail(1, fmt.Errorf("no se pudo abrir el listener: %w", err))
 	}
-	slog.Info("proxy MCP en modo de pruebas", "dirección", listener.Addr().String(), "ruta", "/mcp")
+	slog.Info("proxy MCP en escucha", "dirección", listener.Addr().String(), "pruebas locales", *local)
 	httpServer := &http.Server{
 		Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx },

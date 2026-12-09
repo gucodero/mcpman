@@ -53,6 +53,7 @@ import (
 )
 
 //go:generate mcpman generate -dir ../..
+// OAuth is configured at startup through MCPMAN_OAUTH_* environment variables.
 func main() {
  os.Exit(proxy.Main(os.Args[1:], config.Files, routes))
 }

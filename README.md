@@ -89,10 +89,53 @@ generación y el SHA-256 del lock fija el catálogo resultante.
 El comando devuelve 0 en éxito, 2 ante un uso o manifiesto inválido y 1
 ante fallos de resolución, inspección, catálogo o salidas.
 
+## Ejecutar con OAuth
+
+El programa que deja `mcpman init` lee la configuración al arrancar. Por
+ejemplo, para un emisor que publica JWKS y emite JWT de acceso con
+`typ=at+jwt` y un `kid`:
+
+```sh
+MCPMAN_OAUTH_RESOURCE=https://mcp.example.com/mcp \
+MCPMAN_OAUTH_ISSUER=https://login.example.com \
+MCPMAN_OAUTH_JWKS_URL=https://login.example.com/jwks \
+MCPMAN_OAUTH_ALGORITHMS=RS256 \
+MCPMAN_OAUTH_SCOPES='tools' \
+./mcp -listen 127.0.0.1:8080
+```
+
+El recurso determina la ruta del montaje y debe ser la única audiencia
+del token. Los scopes y algoritmos se separan por espacios. Los algoritmos
+admitidos son RS256, RS384 y RS512. Define
+`MCPMAN_OAUTH_REQUIRE_TENANT=true` para exigir el claim `tenant` además de
+`sub`. Se consultan las claves del emisor en cada petición. Para comprobar
+la revocación individual de tokens, configura en su lugar
+`MCPMAN_OAUTH_INTROSPECTION_URL`, `MCPMAN_OAUTH_CLIENT_ID` y
+`MCPMAN_OAUTH_CLIENT_SECRET`. El endpoint HTTPS debe autenticar al proxy
+mediante Basic y confirmar que se trata de un token de acceso Bearer
+activo, con `iss`, `aud`, `sub` y `exp`, más `scope` y `tenant` cuando
+se exijan.
+
+Cada petición, incluidos los listados, vuelve a verificar el token. Con
+JWKS, un token revocado individualmente sigue siendo válido hasta que
+expira. Usa tokens de corta duración. Con introspección, el proxy corta
+el acceso en la siguiente petición de un token inactivo.
+
+Termina TLS en un frontal que preserve las rutas del montaje y de los
+metadatos, y restringe el listener HTTP al frontal. Proxy y proyectos
+operan como un único recurso OAuth. Mantén los proyectos privados, con
+destinos HTTPS en el manifiesto y con el mismo recurso público en sus
+verificadores. Cada proyecto autoriza al usuario con sus propias reglas.
+Un token nuevo y válido del mismo principal (emisor, actor y tenant)
+conserva el ID de sesión del cliente. Cada proyecto renegocia su enlace
+upstream en el siguiente salto con el nuevo token. Las peticiones y
+streams vencen con el token que los autorizó.
+
 ## Ejecutar en modo de pruebas
 
-Hasta que se implemente OAuth, el proxy requiere `-pruebas-locales` y
-escucha únicamente en una dirección IP de loopback.
+`-pruebas-locales` limita la escucha a una dirección IP de loopback y
+permite destinos HTTP de loopback. Puedes activar OAuth con las mismas
+variables.
 
 ```sh
 PEDIDOS_MCP_URL=http://127.0.0.1:8090/mcp ./mcp -pruebas-locales -listen 127.0.0.1:8080
