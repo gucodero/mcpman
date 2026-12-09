@@ -28,7 +28,9 @@ type resourceRoute struct {
 }
 
 type routing struct {
-	transport http.RoundTripper
+	transport   http.RoundTripper
+	slots       chan struct{}
+	streamSlots chan struct{}
 	Project
 	endpoint             string
 	names                map[string]map[string]bool
