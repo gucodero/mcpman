@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gucodero/mcpman/internal/pinned"
 	"golang.org/x/mod/module"
 	"golang.org/x/mod/zip"
 )
@@ -77,7 +78,7 @@ func main() {
 	}
 	if entry.Source.Module != remoteModule || entry.Source.Version != remoteVersion || entry.Source.Path != "" ||
 		entry.Source.Sum == "" || entry.Source.GoModSum == "" || entry.Netman.Version != netmanVersion ||
-		entry.SHA256 != digest(catalog) || string(catalog) != testCatalog+"\n" {
+		entry.SHA256 != pinned.Digest(catalog) || string(catalog) != testCatalog+"\n" {
 		t.Fatalf("unexpected published provenance or catalog: %+v", entry)
 	}
 

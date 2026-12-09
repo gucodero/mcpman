@@ -60,8 +60,11 @@ indica código, proyecto y campo u operación. El CLI devuelve 0 en éxito,
 ### Extracción y salidas
 
 - `mcpman init` prepara el manifiesto, `go.mod` y `cmd/mcp/main.go` con
-  entrada al runtime y directiva de generación. Falla ante destinos
-  ocupados. La configuración OAuth se inyecta al arrancar.
+  entrada al runtime y directiva de generación. Crea `catalogos_embed.go`
+  en la raíz del módulo para embeber el lock, los catálogos y las tablas.
+  La directiva `//go:embed` solo alcanza archivos de su directorio o de
+  sus subdirectorios. `init` falla ante destinos ocupados, incluido
+  `catalogos_embed.go`. La configuración OAuth se inyecta al arrancar.
 - `mcpman generate` lee el manifiesto e invoca, desde cada raíz,
   `go run -mod=readonly github.com/gucodero/netman/cmd/netman mcp inspect ./cmd/mcp`
   con el paquete seleccionado. Resuelve y registra la versión efectiva
@@ -74,12 +77,14 @@ indica código, proyecto y campo u operación. El CLI devuelve 0 en éxito,
 - Guarda los JSON originales en `catalogos/<prefijo>.json` y
   `mcpman.lock.json` con versión de lock, origen efectivo, paquete,
   versión de netman y reemplazo, tags, toolchain, versión de catálogo y
-  SHA-256 de cada JSON. Emite `cmd/mcp/catalogo_gen.go` con las tablas
-  necesarias para enrutar. Orden estable, sin fechas ni rutas absolutas
-  en las salidas. Valida todas las entradas antes de publicar salidas,
-  protege archivos ajenos y serializa escritores. Publica el lock al
-  final y verifica hashes antes de compilar, de modo que una interrupción
-  deje una discrepancia detectable.
+  SHA-256 de cada JSON y de `cmd/mcp/catalogo_gen.go` (`generatedSHA256`).
+  Ese archivo contiene las tablas necesarias para enrutar. Orden estable,
+  sin fechas ni rutas absolutas en las salidas. Valida todas las entradas
+  antes de publicar salidas, protege archivos ajenos y serializa
+  escritores. Publica el lock al
+  final. `mcpman build` verifica los hashes de los JSON y de las tablas
+  antes de compilar, de modo que una interrupción deje una discrepancia
+  detectable. El binario vuelve a verificarlos al arrancar.
 - `mcpman generate -check` repite la extracción y compara el lock y las
   salidas, incluidos faltantes y obsoletos, sin escribir en los proyectos
   ni en el módulo del proxy. `mcpman build` genera y compila el binario

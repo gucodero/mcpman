@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/gucodero/mcpman/internal/pinned"
 	"golang.org/x/mod/modfile"
 )
 
@@ -300,10 +301,10 @@ func resolvePackage(dir, pkg string) (string, error) {
 	return "", errors.New("package contains no Go source")
 }
 
-func (g goRunner) inspect(ctx context.Context, root string, p project, remote bool, toolchain string, warnings io.Writer) (lockedProject, []byte, error) {
+func (g goRunner) inspect(ctx context.Context, root string, p project, remote bool, toolchain string, warnings io.Writer) (pinned.Project, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	entry := lockedProject{Prefix: p.prefix, Package: p.pkg, Toolchain: toolchain}
+	entry := pinned.Project{Prefix: p.prefix, Package: p.pkg, Toolchain: toolchain}
 	var dir string
 	var err error
 	remoteSource := p.path == "" || remote && p.module != ""
@@ -336,7 +337,7 @@ func (g goRunner) inspect(ctx context.Context, root string, p project, remote bo
 		if err != nil {
 			return entry, nil, p.fail("MP002", field, "cannot resolve downloaded module")
 		}
-		entry.Source = source{Module: download.Path, Version: download.Version, Sum: download.Sum, GoModSum: download.GoModSum}
+		entry.Source = pinned.Source{Module: download.Path, Version: download.Version, Sum: download.Sum, GoModSum: download.GoModSum}
 	} else {
 		entry.Source.Path = filepath.ToSlash(filepath.Clean(p.path))
 	}
@@ -385,9 +386,9 @@ func (g goRunner) inspect(ctx context.Context, root string, p project, remote bo
 	}
 	entry.Netman.Version = netman.Version
 	if replacement := netman.Replace; replacement != nil {
-		entry.Netman.Replace = &replacementSource{Module: replacement.Path, Version: replacement.Version}
+		entry.Netman.Replace = &pinned.ReplacementSource{Module: replacement.Path, Version: replacement.Version}
 		if replacement.Version == "" {
-			entry.Netman.Replace = &replacementSource{Path: filepath.ToSlash(filepath.Clean(replacement.Path))}
+			entry.Netman.Replace = &pinned.ReplacementSource{Path: filepath.ToSlash(filepath.Clean(replacement.Path))}
 		}
 	}
 	command := netmanModule + "/cmd/netman"
@@ -406,7 +407,7 @@ func (g goRunner) inspect(ctx context.Context, root string, p project, remote bo
 		return entry, nil, p.fail("MP004", "catalog", "%v", err)
 	}
 	entry.CatalogVersion = c.Version
-	entry.SHA256 = digest(data)
+	entry.SHA256 = pinned.Digest(data)
 	return entry, data, nil
 }
 

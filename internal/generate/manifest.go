@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gucodero/mcpman/internal/contract"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/mod/module"
 )
@@ -19,9 +21,8 @@ import (
 const manifestName = "mcpman.yaml"
 
 var (
-	prefixPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
-	envReference  = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
-	yamlLine      = regexp.MustCompile(`(?m)yaml: line ([0-9]+):`)
+	envReference = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
+	yamlLine     = regexp.MustCompile(`(?m)yaml: line ([0-9]+):`)
 )
 
 type Diagnostic struct {
@@ -35,8 +36,8 @@ func (d *Diagnostic) Error() string {
 }
 
 type project struct {
-	prefix, path, module, version, pkg string
-	node                               *yaml.Node
+	prefix, path, module, version, pkg, endpoint string
+	node                                         *yaml.Node
 }
 
 func diagnostic(code string, node *yaml.Node, format string, args ...any) *Diagnostic {
@@ -109,7 +110,7 @@ func parseManifest(r io.Reader) ([]project, error) {
 		if field := fields["prefix"]; field != nil {
 			p.prefix = field.Value
 		}
-		if !prefixPattern.MatchString(p.prefix) || seen[p.prefix] {
+		if !contract.ValidPrefix(p.prefix) || seen[p.prefix] {
 			return nil, p.fail("MP001", "prefix", "invalid or duplicate prefix")
 		}
 		seen[p.prefix] = true
@@ -141,8 +142,9 @@ func parseManifest(r io.Reader) ([]project, error) {
 			}
 		}
 		if field := fields["url"]; field == nil || !validEndpoint(field.Value) {
-			return nil, p.fail("MP001", "url", "expected an HTTPS endpoint or a single environment reference")
+			return nil, p.fail("MP001", "url", "se requiere HTTPS, HTTP en loopback o una referencia a una variable de entorno")
 		}
+		p.endpoint = fields["url"].Value
 		projects = append(projects, p)
 	}
 	return projects, nil
@@ -178,8 +180,12 @@ func validEndpoint(raw string) bool {
 	if envReference.MatchString(raw) {
 		return true
 	}
+	return validResolvedEndpoint(raw)
+}
+
+func validResolvedEndpoint(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+	if err != nil || (u.Scheme != "https" && (u.Scheme != "http" || !IsLoopback(u.Hostname()))) || u.Hostname() == "" || u.User != nil ||
 		u.ForceQuery || strings.ContainsAny(raw, "?# \\\t\r\n{}") {
 		return false
 	}
@@ -191,4 +197,30 @@ func validEndpoint(raw string) bool {
 		return err == nil && value > 0
 	}
 	return !strings.HasSuffix(u.Host, ":")
+}
+
+// IsLoopback accepts numeric loopback addresses only.
+func IsLoopback(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Zone() == "" && addr.Unmap().IsLoopback()
+}
+
+// Endpoints resolves deployment URLs without inspecting the project sources.
+func Endpoints(dir string) (map[string]string, error) {
+	projects, err := readManifest(dir)
+	if err != nil {
+		return nil, err
+	}
+	endpoints := make(map[string]string, len(projects))
+	for _, p := range projects {
+		raw := p.endpoint
+		if envReference.MatchString(raw) {
+			raw = os.Getenv(raw[2 : len(raw)-1])
+		}
+		if !validResolvedEndpoint(raw) {
+			return nil, p.fail("MP001", "url", "se requiere HTTPS o HTTP en una dirección loopback, con la variable de entorno resuelta")
+		}
+		endpoints[p.prefix] = raw
+	}
+	return endpoints, nil
 }

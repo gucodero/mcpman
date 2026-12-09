@@ -91,13 +91,18 @@ func (u URI) Overlaps(v URI) bool {
 	return true
 }
 
-// Canonical returns the concrete URI with each decoded path segment escaped once.
+// Canonical matches netman's escaping for concrete URIs. For templates it
+// preserves {variable} so a variable and a literal %7Bvariable%7D stay distinct.
 func (u URI) Canonical() string {
 	var out strings.Builder
 	out.WriteString(u.base)
-	for _, part := range u.parts {
+	for i, part := range u.parts {
 		out.WriteByte('/')
-		out.WriteString(url.PathEscape(part))
+		if u.vars[i] != "" {
+			out.WriteString(part)
+		} else {
+			out.WriteString(url.PathEscape(part))
+		}
 	}
 	out.WriteString(u.query)
 	return out.String()
