@@ -239,10 +239,10 @@ func main() {
 	if err := os.WriteFile("go.mod", []byte("modified in copy"), 0644); err != nil {
 		panic(err)
 	}
-	fmt.Print(%s)
+	%s
 }
 `
-	write(t, inspector, strings.Replace(inspectorSource, "%s", strconv.Quote(raw), 1))
+	write(t, inspector, strings.Replace(inspectorSource, "%s", "fmt.Print("+strconv.Quote(raw)+")", 1))
 	manifest := filepath.Join(dir, "mcpman.yaml")
 	write(t, manifest, "version: 1\nprojects:\n  - prefix: app\n    path: app\n    url: https://example.com/mcp\n")
 	before := sourceHashes(t, src)
@@ -269,8 +269,20 @@ func main() {
 		t.Fatalf("unexpected tags in lock: %s", lock)
 	}
 	bad := strings.Replace(raw, `"operations"`, `"Operations"`, 1)
-	write(t, inspector, strings.Replace(inspectorSource, "%s", strconv.Quote(bad), 1))
+	write(t, inspector, strings.Replace(inspectorSource, "%s", "fmt.Print("+strconv.Quote(bad)+")", 1))
 	runWant(t, dir, 1, "MP004: project \"app\", catalog:", "generate")
+
+	write(t, inspector, strings.Replace(inspectorSource, "%s", `fmt.Fprintln(os.Stderr, "\x1b[31mnetman: inspect failed\x1b[0m at https://example.test/mcp?token=fixture")
+	os.Exit(7)`, 1))
+	var stderr bytes.Buffer
+	code := run(t.Context(), dir, []string{"generate"}, &stderr)
+	diagnostic := stderr.String()
+	if code != 1 ||
+		!strings.Contains(diagnostic, "MP003: project \"app\", inspect: netman inspection failed:") ||
+		!strings.Contains(diagnostic, "netman: inspect failed at <url>") ||
+		strings.Contains(diagnostic, "\x1b") || strings.Contains(diagnostic, "token=fixture") {
+		t.Fatalf("generate = %d, %q; want exit 1 with MP003 and sanitized netman diagnostic", code, diagnostic)
+	}
 
 	write(t, filepath.Join(src, "go.mod"), mod+"replace github.com/gucodero/netman => ../netman\n")
 	runWant(t, dir, 1, "MP002: project \"app\", path: directory replacements", "generate")
@@ -325,8 +337,13 @@ func TestInvalidEndpointPortExitCode(t *testing.T) {
 
 func runWant(t *testing.T, dir string, want int, msg string, args ...string) {
 	t.Helper()
+	runWantContext(t, t.Context(), dir, want, msg, args...)
+}
+
+func runWantContext(t *testing.T, ctx context.Context, dir string, want int, msg string, args ...string) {
+	t.Helper()
 	var stderr bytes.Buffer
-	if code := run(t.Context(), dir, args, &stderr); code != want || !strings.Contains(stderr.String(), msg) {
+	if code := run(ctx, dir, args, &stderr); code != want || !strings.Contains(stderr.String(), msg) {
 		t.Fatalf("run(%v) = %d, %q; want %d with %q", args, code, stderr.String(), want, msg)
 	}
 }

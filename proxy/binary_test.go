@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gucodero/mcpman/internal/generate"
+	"github.com/gucodero/mcpman/internal/mcptest"
 )
 
 func fixedProxy(t *testing.T) (string, string) {
@@ -165,8 +165,8 @@ func TestGeneratedBinary(t *testing.T) {
 		token := i.sign(t, i.claims(), "at+jwt", jwt.SigningMethodRS256, i.key)
 		alpha, beta := testUpstream("alpha"), testUpstream("beta")
 		verifier := i.mount(t)
-		a := oauthTLSServer(t, verifier.protect(alpha.handler))
-		b := oauthTLSServer(t, verifier.protect(beta.handler))
+		a := mcptest.StartTLS(t, verifier.protect(alpha.handler))
+		b := mcptest.StartTLS(t, verifier.protect(beta.handler))
 		root := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: a.Certificate().Raw})
 		rootFile := filepath.Join(dir, "test-root.pem")
 		if err := os.WriteFile(rootFile, root, 0600); err != nil {
@@ -204,51 +204,10 @@ func TestGeneratedBinary(t *testing.T) {
 
 func startGenerated(t *testing.T, dir, binary string, env []string, args ...string) (string, func()) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	cmd := exec.CommandContext(ctx, binary, append(args, "-listen", "127.0.0.1:0")...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), env...)
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cancel()
-		if cmd.ProcessState == nil {
-			_ = cmd.Wait()
-		}
-	})
-	endpoint := make(chan string, 1)
-	go func() {
-		defer close(endpoint)
-		scan := bufio.NewScanner(stderr)
-		for scan.Scan() {
-			if _, after, ok := strings.Cut(scan.Text(), "dirección="); ok {
-				addr, _, _ := strings.Cut(after, " ")
-				endpoint <- "http://" + addr
-			}
-		}
-	}()
-	select {
-	case base := <-endpoint:
-		if base == "" {
-			t.Fatal("el binario terminó antes de abrir el listener")
-		}
-		return base, func() {
-			if err := cmd.Process.Signal(os.Interrupt); err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Wait(); err != nil {
-				t.Fatalf("apagado del proxy: %v", err)
-			}
-		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-		return "", nil
-	}
+	const timeout = 30 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	t.Cleanup(cancel)
+	address, stop := mcptest.StartProcess(t, ctx, dir, binary, timeout, timeout,
+		mcptest.DetectAddress("", "dirección="), env, append(args, "-listen", "127.0.0.1:0")...)
+	return "http://" + address, stop
 }

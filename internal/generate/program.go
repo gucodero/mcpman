@@ -15,7 +15,9 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/gucodero/mcpman/internal/goprocess"
 	"github.com/gucodero/mcpman/internal/pinned"
 	"golang.org/x/mod/module"
 )
@@ -160,7 +162,8 @@ func Build(ctx context.Context, dir string, remote bool, output io.Writer) error
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stdout, cmd.Stderr = output, output
-	boundProcess(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	goprocess.Bind(cmd)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("falló go build ./cmd/mcp: %w", err)
 	}

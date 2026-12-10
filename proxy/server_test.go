@@ -14,6 +14,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/gucodero/mcpman/internal/mcptest"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -100,14 +101,7 @@ func testUpstream(label string) *fixture {
 
 func connect(t *testing.T, endpoint string, client *http.Client) *mcp.ClientSession {
 	t.Helper()
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "prueba"}, nil).Connect(t.Context(),
-		&mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: client, DisableStandaloneSSE: true, MaxRetries: -1},
-		&mcp.ClientSessionOptions{ProtocolVersion: protocolVersion})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	return cs
+	return mcptest.Connect(t, t.Context(), endpoint, client, "prueba", protocolVersion)
 }
 
 func assertDispatch(t *testing.T, cs *mcp.ClientSession) {

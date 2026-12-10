@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/gucodero/mcpman/internal/goprocess"
 	"github.com/gucodero/mcpman/internal/pinned"
 	"golang.org/x/mod/modfile"
 )
@@ -126,7 +127,7 @@ func (g goRunner) run(ctx context.Context, dir string, args ...string) ([]byte, 
 	cmd.Dir = dir
 	cmd.Env = g.env
 	cmd.WaitDelay = 2 * time.Second
-	boundProcess(cmd)
+	goprocess.Bind(cmd)
 	out := limitedBuffer{limit: 32 << 20}
 	log := limitedBuffer{limit: 64 << 10}
 	cmd.Stdout, cmd.Stderr = &out, &log
