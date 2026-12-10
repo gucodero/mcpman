@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -429,55 +430,57 @@ func oauthSessions(t *testing.T, listener bool) {
 }
 
 func TestOAuthStreamExpiresWithItsToken(t *testing.T) {
-	s, err := newServer(nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(s.close)
-	expires := time.Now().Add(500 * time.Millisecond)
-	s.oauth, err = buildOAuth(oauthConfig{
-		Resource: testResource, AuthorizationServers: []string{"https://issuer.example"},
-		VerifyToken: func(_ context.Context, token, resource string) (verifiedToken, error) {
-			claims := verifiedToken{
-				Issuer: "https://issuer.example", Actor: "alice", Audiences: []string{resource},
-				Expiration: expires,
-			}
-			if token == "renewed" {
-				claims.Expiration = expires.Add(time.Hour)
-			}
-			return claims, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := s.handler()
-	client := connect(t, testResource, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		r.Header.Set("Authorization", "Bearer original")
-		if r.Method == http.MethodDelete {
-			r.Header.Set("Authorization", "Bearer renewed")
+	synctest.Test(t, func(t *testing.T) {
+		s, err := newServer(nil, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return inProcess(h).RoundTrip(r)
-	})})
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	r := httptest.NewRequestWithContext(ctx, http.MethodGet, testResource, nil)
-	r.Header.Set("Authorization", "Bearer original")
-	r.Header.Set("Mcp-Session-Id", client.ID())
-	r.Header.Set("Mcp-Protocol-Version", protocolVersion)
-	r.Header.Set("Accept", "text/event-stream")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if ctx.Err() != nil || time.Now().Before(expires) || w.Code != http.StatusOK ||
-		w.Header().Get("Content-Type") != "text/event-stream" {
-		t.Fatalf("duración o respuesta del stream inesperada: HTTP %d, contexto %v", w.Code, ctx.Err())
-	}
-	if w := oauthList(h, client.ID(), "original"); w.Code != http.StatusUnauthorized {
-		t.Fatalf("listado con token expirado: HTTP %d", w.Code)
-	}
-	if w := oauthList(h, client.ID(), "renewed"); w.Code != http.StatusOK {
-		t.Fatalf("listado con token renovado: HTTP %d", w.Code)
-	}
+		t.Cleanup(s.close)
+		expires := time.Now().Add(500 * time.Millisecond)
+		s.oauth, err = buildOAuth(oauthConfig{
+			Resource: testResource, AuthorizationServers: []string{"https://issuer.example"},
+			VerifyToken: func(_ context.Context, token, resource string) (verifiedToken, error) {
+				claims := verifiedToken{
+					Issuer: "https://issuer.example", Actor: "alice", Audiences: []string{resource},
+					Expiration: expires,
+				}
+				if token == "renewed" {
+					claims.Expiration = expires.Add(time.Hour)
+				}
+				return claims, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := s.handler()
+		client := connect(t, testResource, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			r.Header.Set("Authorization", "Bearer original")
+			if r.Method == http.MethodDelete {
+				r.Header.Set("Authorization", "Bearer renewed")
+			}
+			return inProcess(h).RoundTrip(r)
+		})})
+		ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+		defer cancel()
+		r := httptest.NewRequestWithContext(ctx, http.MethodGet, testResource, nil)
+		r.Header.Set("Authorization", "Bearer original")
+		r.Header.Set("Mcp-Session-Id", client.ID())
+		r.Header.Set("Mcp-Protocol-Version", protocolVersion)
+		r.Header.Set("Accept", "text/event-stream")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if ctx.Err() != nil || time.Now().Before(expires) || w.Code != http.StatusOK ||
+			w.Header().Get("Content-Type") != "text/event-stream" {
+			t.Fatalf("duración o respuesta del stream inesperada: HTTP %d, contexto %v", w.Code, ctx.Err())
+		}
+		if w := oauthList(h, client.ID(), "original"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("listado con token expirado: HTTP %d", w.Code)
+		}
+		if w := oauthList(h, client.ID(), "renewed"); w.Code != http.StatusOK {
+			t.Fatalf("listado con token renovado: HTTP %d", w.Code)
+		}
+	})
 }
 
 func TestOAuthIntrospectionRevocation(t *testing.T) {

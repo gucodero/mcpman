@@ -148,6 +148,18 @@ y las URIs de recursos llevan el prefijo del proyecto en el esquema. Si
 un proyecto falla al listar, el proxy registra la degradación y devuelve
 las entradas de los proyectos que sí respondieron.
 
+Los cuatro listados devuelven hasta 64 entradas por página. Sigue
+`nextCursor` con la misma sesión y credencial en el mismo método. El cursor
+vence en dos minutos. Si cambia el listado o la disponibilidad de algún
+proyecto, vuelve a listar desde el principio.
+
+El GET SSE de la sesión avisa de cambios en los listados que el cliente
+ya consultó, incluidos los cambios detectados por caída o recuperación.
+Los avisos se agrupan y reflejan la visibilidad de esa credencial. Una
+sesión dura como máximo ocho horas y se cierra tras quince minutos sin
+peticiones. El proxy cierra sus enlaces upstream al terminar la sesión e
+intenta el DELETE upstream solo mientras disponga de una credencial vigente.
+
 ## Licencia
 
 [MIT](LICENSE).

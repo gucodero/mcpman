@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
@@ -25,6 +25,10 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func inProcess(handler http.Handler) http.RoundTripper {
 	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.Header.Get("Accept") == "text/event-stream" {
+			// A recorder cannot expose headers before an SSE handler returns.
+			return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: http.NoBody}, nil
+		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w.Result(), nil
@@ -40,8 +44,7 @@ type fixture struct {
 func testUpstream(label string) *fixture {
 	f := new(fixture)
 	server := mcp.NewServer(&mcp.Implementation{Name: label}, &mcp.ServerOptions{
-		PageSize:           1,
-		InitializedHandler: func(context.Context, *mcp.InitializedRequest) { f.initialized.Add(1) },
+		PageSize: 1,
 	})
 	tool := &mcp.Tool{Name: "echo", Description: label, InputSchema: map[string]any{"type": "object"}}
 	server.AddTool(tool, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -76,8 +79,15 @@ func testUpstream(label string) *fixture {
 			http.Error(w, "detalle privado", http.StatusServiceUnavailable)
 			return
 		}
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		if r.Method == http.MethodDelete {
 			f.deletes.Add(1)
+		}
+		if r.Method == http.MethodPost && r.Header.Get("Mcp-Session-Id") == "" {
+			f.initialized.Add(1)
 		}
 		if r.Method == http.MethodPost && r.Header.Get("Mcp-Session-Id") != "" && f.expire.Swap(false) {
 			http.NotFound(w, r)
@@ -177,8 +187,8 @@ func TestDispatchStreamableHTTP(t *testing.T) {
 	s.byPrefix["beta"].transport = inProcess(b.handler)
 	client := &http.Client{Transport: inProcess(s.handler())}
 	cs := connect(t, "http://127.0.0.1/mcp", client)
-	if result := cs.InitializeResult(); result.Capabilities.Tools.ListChanged ||
-		result.Capabilities.Prompts.ListChanged || result.Capabilities.Resources.ListChanged ||
+	if result := cs.InitializeResult(); !result.Capabilities.Tools.ListChanged ||
+		!result.Capabilities.Prompts.ListChanged || !result.Capabilities.Resources.ListChanged ||
 		result.Capabilities.Resources.Subscribe {
 		t.Fatalf("capacidades inesperadas: %+v", result.Capabilities)
 	}
@@ -209,10 +219,26 @@ func TestDispatchStreamableHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.offline.Store(false)
+	s.mu.Lock()
+	closed := s.bindings[cs.ID()].links
+	s.mu.Unlock()
 	if err := cs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitForDeletes(t, a, b, 1)
+	<-closed.done
+	s.mu.Lock()
+	_, bound := s.bindings[cs.ID()]
+	_, retained := s.clients[closed.session]
+	s.mu.Unlock()
+	if bound || retained {
+		t.Fatal("el proxy retuvo la sesión cerrada")
+	}
+	for range closed.protocol.Sessions() {
+		t.Fatal("el SDK retuvo la sesión cerrada")
+	}
+	if a.deletes.Load() != 1 || b.deletes.Load() != 1 {
+		t.Fatalf("DELETE upstream: %d, %d", a.deletes.Load(), b.deletes.Load())
+	}
 
 	active := connect(t, "http://127.0.0.1/mcp", client)
 	if list, err := active.ListTools(t.Context(), nil); err != nil || len(list.Tools) != 2 {
@@ -238,9 +264,26 @@ func TestPagesRejectsPartialResults(t *testing.T) {
 	if err != nil || !slices.Equal(got, []int{1, 2}) {
 		t.Fatalf("páginas: %v, %v", got, err)
 	}
-	_, err = pages(func(string) ([]int, string, error) { return nil, "", io.ErrUnexpectedEOF })
-	if err == nil {
-		t.Fatal("aceptó un listado incompleto")
+	got, err = pages(func(cursor string) ([]int, string, error) {
+		if cursor == "" {
+			return []int{1}, "next", nil
+		}
+		return nil, "", io.ErrUnexpectedEOF
+	})
+	if err == nil || got != nil {
+		t.Fatalf("conservó un listado incompleto: %v, %v", got, err)
+	}
+	got, err = pages(func(cursor string) ([]int, string, error) {
+		return []int{1}, cursor + "x", nil
+	})
+	if err == nil || got != nil {
+		t.Fatalf("aceptó más de %d páginas: %v, %v", maxPages, got, err)
+	}
+	got, err = pages(func(string) ([]int, string, error) {
+		return make([]int, maxItems+1), "", nil
+	})
+	if err == nil || got != nil {
+		t.Fatalf("aceptó más de %d elementos: %v", maxItems, err)
 	}
 }
 
@@ -299,21 +342,6 @@ func TestPromptArgumentsRemainRaw(t *testing.T) {
 	}
 }
 
-func waitForDeletes(t *testing.T, a, b *fixture, want int32) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	tick := time.NewTicker(time.Millisecond)
-	defer tick.Stop()
-	for a.deletes.Load() != want || b.deletes.Load() != want {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("DELETE upstream tras cerrar el cliente: %d, %d", a.deletes.Load(), b.deletes.Load())
-		case <-tick.C:
-		}
-	}
-}
-
 func TestUpstreamDenials(t *testing.T) {
 	up := mcp.NewServer(implementation, nil)
 	up.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -365,37 +393,42 @@ func TestUpstreamDenials(t *testing.T) {
 }
 
 func TestListingReachesHealthyProjectAfterEightTimeouts(t *testing.T) {
-	var projects []Project
-	endpoints := map[string]string{}
-	for i := range 8 {
-		prefix := fmt.Sprintf("slow-%d", i)
-		projects = append(projects, project(prefix))
-		endpoints[prefix] = "http://127.0.0.1/" + prefix
-	}
-	projects = append(projects, project("healthy"))
-	endpoints["healthy"] = "http://127.0.0.1/healthy"
-	s, err := newServer(projects, endpoints)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(s.close)
-	var timedOut atomic.Int32
-	for _, route := range s.projects[:8] {
-		route.transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			<-r.Context().Done()
-			if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
-				timedOut.Add(1)
-			}
-			return nil, r.Context().Err()
-		})
-	}
-	s.byPrefix["healthy"].transport = inProcess(testUpstream("healthy").handler)
-	links := &clientLinks{links: map[string]*upstream{}}
-	t.Cleanup(links.close)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	got := merged(ctx, s, links, "tools/list", listTools, func(tool *mcp.Tool) string { return tool.Name })
-	if ctx.Err() != nil || timedOut.Load() != 8 || len(got) != 1 || got[0].Name != "healthy__echo" {
-		t.Fatalf("listado: %+v, %d proyectos agotaron el plazo, error global: %v", got, timedOut.Load(), ctx.Err())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var projects []Project
+		endpoints := map[string]string{}
+		for i := range 8 {
+			prefix := fmt.Sprintf("slow-%d", i)
+			projects = append(projects, project(prefix))
+			endpoints[prefix] = "http://127.0.0.1/" + prefix
+		}
+		projects = append(projects, project("healthy"))
+		endpoints["healthy"] = "http://127.0.0.1/healthy"
+		s, err := newServer(projects, endpoints)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.close)
+		var timedOut atomic.Int32
+		for _, route := range s.projects[:8] {
+			var expired atomic.Bool
+			route.transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				// The SDK can also send a detached cancellation. Count
+				// projects whose deadline expired, rather than HTTP requests.
+				if errors.Is(r.Context().Err(), context.DeadlineExceeded) && !expired.Swap(true) {
+					timedOut.Add(1)
+				}
+				return nil, r.Context().Err()
+			})
+		}
+		s.byPrefix["healthy"].transport = inProcess(testUpstream("healthy").handler)
+		links := &clientLinks{links: map[string]*upstream{}}
+		t.Cleanup(links.close)
+		ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+		defer cancel()
+		got, _ := merged(ctx, s, links, "tools/list", listTools, func(tool *mcp.Tool) string { return tool.Name })
+		if ctx.Err() != nil || timedOut.Load() != 8 || len(got) != 1 || got[0].Name != "healthy__echo" {
+			t.Fatalf("listado: %+v, %d proyectos agotaron el plazo, error global: %v", got, timedOut.Load(), ctx.Err())
+		}
+	})
 }

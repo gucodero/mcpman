@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -27,7 +28,7 @@ func (s *server) named(kind, name string) (*routing, string) {
 	return p, original
 }
 
-func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
+func (s *server) dispatch(protocol *mcp.Server, next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		ss := req.GetSession().(*mcp.ServerSession)
 		var call incomingCall
@@ -41,11 +42,13 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 		cred := call.credential
 		switch method {
 		case "initialize":
-			result, err := next(ctx, method, req)
-			if s.oauth != nil && err == nil && cred.token != "" {
-				s.links(ss, cred)
+			if s.oauth != nil && cred.token == "" {
+				return nil, &jsonrpc.Error{Code: -32003, Message: "acceso denegado"}
 			}
-			return result, err
+			if s.links(protocol, ss, cred) == nil {
+				return nil, context.Canceled
+			}
+			return next(ctx, method, req)
 		case "tools/list", "prompts/list", "resources/list", "resources/templates/list", "tools/call", "prompts/get", "resources/read":
 		case "resources/subscribe", "resources/unsubscribe", "subscriptions/listen", "completion/complete", "logging/setLevel":
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "método MCP no implementado"}
@@ -55,7 +58,7 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 		if s.oauth != nil && cred.token == "" {
 			return nil, &jsonrpc.Error{Code: -32003, Message: "acceso denegado"}
 		}
-		links := s.links(ss, cred)
+		links := s.links(protocol, ss, cred)
 		if links == nil {
 			return nil, context.Canceled
 		}
@@ -65,6 +68,8 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		ctx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
+		stopSession := context.AfterFunc(links.ctx, cancel)
+		defer stopSession()
 		if call.ctx != nil {
 			stop := context.AfterFunc(call.ctx, cancel)
 			defer stop()
@@ -74,25 +79,45 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 
 		switch method {
 		case "tools/list":
-			if params, _ := req.GetParams().(*mcp.ListToolsParams); params != nil && params.Cursor != "" {
-				return nil, invalidOperation()
+			params, _ := req.GetParams().(*mcp.ListToolsParams)
+			var cursor string
+			if params != nil {
+				cursor = params.Cursor
 			}
-			return &mcp.ListToolsResult{Tools: merged(ctx, s, links, method, listTools, func(v *mcp.Tool) string { return v.Name })}, nil
+			return paginated(ctx, s, links, method, cursor, listTools, func(v *mcp.Tool) string { return v.Name },
+				func(items []*mcp.Tool, next string) mcp.Result {
+					return &mcp.ListToolsResult{Tools: items, NextCursor: next}
+				})
 		case "prompts/list":
-			if params, _ := req.GetParams().(*mcp.ListPromptsParams); params != nil && params.Cursor != "" {
-				return nil, invalidOperation()
+			params, _ := req.GetParams().(*mcp.ListPromptsParams)
+			var cursor string
+			if params != nil {
+				cursor = params.Cursor
 			}
-			return &mcp.ListPromptsResult{Prompts: merged(ctx, s, links, method, listPrompts, func(v *mcp.Prompt) string { return v.Name })}, nil
+			return paginated(ctx, s, links, method, cursor, listPrompts, func(v *mcp.Prompt) string { return v.Name },
+				func(items []*mcp.Prompt, next string) mcp.Result {
+					return &mcp.ListPromptsResult{Prompts: items, NextCursor: next}
+				})
 		case "resources/list":
-			if params, _ := req.GetParams().(*mcp.ListResourcesParams); params != nil && params.Cursor != "" {
-				return nil, invalidOperation()
+			params, _ := req.GetParams().(*mcp.ListResourcesParams)
+			var cursor string
+			if params != nil {
+				cursor = params.Cursor
 			}
-			return &mcp.ListResourcesResult{Resources: merged(ctx, s, links, method, listResources, func(v *mcp.Resource) string { return v.URI })}, nil
+			return paginated(ctx, s, links, method, cursor, listResources, func(v *mcp.Resource) string { return v.URI },
+				func(items []*mcp.Resource, next string) mcp.Result {
+					return &mcp.ListResourcesResult{Resources: items, NextCursor: next}
+				})
 		case "resources/templates/list":
-			if params, _ := req.GetParams().(*mcp.ListResourceTemplatesParams); params != nil && params.Cursor != "" {
-				return nil, invalidOperation()
+			params, _ := req.GetParams().(*mcp.ListResourceTemplatesParams)
+			var cursor string
+			if params != nil {
+				cursor = params.Cursor
 			}
-			return &mcp.ListResourceTemplatesResult{ResourceTemplates: merged(ctx, s, links, method, listTemplates, func(v *mcp.ResourceTemplate) string { return v.URITemplate })}, nil
+			return paginated(ctx, s, links, method, cursor, listTemplates, func(v *mcp.ResourceTemplate) string { return v.URITemplate },
+				func(items []*mcp.ResourceTemplate, next string) mcp.Result {
+					return &mcp.ListResourceTemplatesResult{ResourceTemplates: items, NextCursor: next}
+				})
 		case "tools/call":
 			args, _ := req.GetParams().(*mcp.CallToolParamsRaw)
 			if args == nil || len(args.InputResponses) != 0 || args.RequestState != "" {
@@ -102,7 +127,7 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 			if p == nil {
 				return nil, invalidOperation()
 			}
-			result, err := useUpstream(ctx, links, p, method, func(cs *mcp.ClientSession) (*mcp.CallToolResult, error) {
+			result, err := useUpstream(ctx, links, p, method, func(ctx context.Context, cs *mcp.ClientSession) (*mcp.CallToolResult, error) {
 				var params mcp.CallToolParams
 				params.Name, params.Meta = name, args.Meta
 				if len(args.Arguments) > 0 {
@@ -131,7 +156,7 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 			params := *args
 			params.Name = name
-			result, err := useUpstream(ctx, links, p, method, func(cs *mcp.ClientSession) (*mcp.GetPromptResult, error) {
+			result, err := useUpstream(ctx, links, p, method, func(ctx context.Context, cs *mcp.ClientSession) (*mcp.GetPromptResult, error) {
 				promptCtx := ctx
 				if call.promptArgs != nil {
 					promptCtx = context.WithValue(ctx, promptArgsKey{}, call.promptArgs)
@@ -166,7 +191,9 @@ func (s *server) dispatch(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 			params := *args
 			params.URI = uri
-			result, err := useUpstream(ctx, links, p, method, func(cs *mcp.ClientSession) (*mcp.ReadResourceResult, error) { return cs.ReadResource(ctx, &params) })
+			result, err := useUpstream(ctx, links, p, method, func(ctx context.Context, cs *mcp.ClientSession) (*mcp.ReadResourceResult, error) {
+				return cs.ReadResource(ctx, &params)
+			})
 			if err != nil {
 				return nil, upstreamError(p.Prefix, method, err)
 			}
@@ -199,11 +226,15 @@ func (p *routing) rewriteContent(content mcp.Content) {
 	}
 }
 
-const maxPages = 64
-const maxItems = 10000
+const (
+	maxPages  = 64
+	maxItems  = 10000
+	maxFanOut = 8
+)
 
 func pages[T any](fetch func(string) ([]T, string, error)) ([]T, error) {
 	var items []T
+	totalBytes := 0
 	seen := map[string]bool{}
 	cursor := ""
 	for range maxPages {
@@ -212,6 +243,14 @@ func pages[T any](fetch func(string) ([]T, string, error)) ([]T, error) {
 			return nil, err
 		}
 		if len(items)+len(page) > maxItems {
+			return nil, fmt.Errorf("listado MCP demasiado grande")
+		}
+		data, err := json.Marshal(page)
+		if err != nil {
+			return nil, err
+		}
+		totalBytes += len(data) + len(next)
+		if totalBytes > maxResponseBytes {
 			return nil, fmt.Errorf("listado MCP demasiado grande")
 		}
 		items = append(items, page...)
@@ -228,11 +267,12 @@ func pages[T any](fetch func(string) ([]T, string, error)) ([]T, error) {
 }
 
 func merged[T any](ctx context.Context, s *server, links *clientLinks, method string,
-	list func(context.Context, *mcp.ClientSession, *routing) ([]T, error), key func(T) string) []T {
+	list func(context.Context, *mcp.ClientSession, *routing) ([]T, error), key func(T) string) ([]T, []bool) {
 	perProject := make([][]T, len(s.projects))
+	available := make([]bool, len(s.projects))
 	var wg sync.WaitGroup
 	// Bound concurrent upstream listings in each aggregate request.
-	workers := min(8, len(s.projects))
+	workers := min(maxFanOut, len(s.projects))
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		deadline = time.Now().Add(requestTimeout)
@@ -243,15 +283,14 @@ func merged[T any](ctx context.Context, s *server, links *clientLinks, method st
 				p := s.projects[i]
 				// Reserve time for each project still assigned to this worker.
 				remaining := 1 + (len(s.projects)-1-i)/workers
-				budget := min(5*time.Second, time.Until(deadline)/time.Duration(remaining+1))
+				budget := min(listTimeout, time.Until(deadline)/time.Duration(remaining+1))
 				projectCtx, cancel := context.WithTimeout(ctx, budget)
-				items, err := useUpstream(projectCtx, links, p, method, func(cs *mcp.ClientSession) ([]T, error) {
-					return list(projectCtx, cs, p)
-				})
+				items, err := projectList(projectCtx, links, p, method, list, key)
 				cancel()
 				if err != nil {
 					continue
 				}
+				available[i] = true
 				perProject[i] = items
 			}
 		})
@@ -269,7 +308,7 @@ func merged[T any](ctx context.Context, s *server, links *clientLinks, method st
 		}
 	}
 	slices.SortStableFunc(result, func(a, b T) int { return strings.Compare(key(a), key(b)) })
-	return result
+	return result, available
 }
 
 func listTools(ctx context.Context, cs *mcp.ClientSession, p *routing) ([]*mcp.Tool, error) {

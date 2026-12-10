@@ -155,6 +155,8 @@ jerárquica de netman para recursos y plantillas.
   posición y huella del listado. Revalidar el listado al continuar y
   pedir que se reinicie si cambia la visibilidad o disponibilidad. Los
   cursores ajenos o caducos reciben un error de parámetros.
+  El proxy emite páginas de 64 entradas y cifra y autentica los cursores
+  con una clave efímera. Cada cursor dura dos minutos.
 - Resolver `tools/call`, `prompts/get` y `resources/read` por prefijo y
   contrato. En lecturas usar primero la resolución exacta o por plantilla
   sin ambigüedad. Preservar argumentos, contenidos, MIME, datos
@@ -183,12 +185,24 @@ notificación MCP con el ID del salto upstream. Acotar concurrencia y
 tamaño por proyecto, limitar el fan-out y aplicar plazos por conexión,
 listado y llamada dentro del plazo global. Cada petición y stream SSE vence a más
 tardar con el token que lo autorizó.
+El plazo global es de 15 segundos, con hasta
+3 para conectar, 5 para listar un proyecto y 10 para una llamada. Cada
+listado upstream admite hasta 64 páginas, 10 000 elementos y 8 MiB de
+elementos y cursores. Cada respuesta upstream de operación tiene un tope de 8 MiB. El SDK limita
+el tamaño de cada evento en los streams de avisos.
+El proxy usa hasta ocho workers por listado, admite ocho operaciones
+simultáneas por proyecto y reserva un cupo separado de 32 streams de
+avisos por proyecto. La sesión cliente vence a las ocho horas o tras
+quince minutos sin peticiones.
 
 Si un upstream anuncia `listChanged`, consumir sus avisos por la sesión,
 invalidar el listado afectado y enviar al cliente la notificación MCP
 de la clase correspondiente, agrupada y sin datos de otros actores.
-Emitir también avisos cuando se detecta caída o recuperación que altera
-el listado. Anunciar estas capacidades solo si están implementadas.
+El proxy vuelve a consultar los listados ya observados con la credencial
+de ese enlace y compara su proyección visible antes de enviar un aviso
+por el transporte del SDK de esa misma sesión y credencial. Aplica la misma
+comparación al detectar una caída o recuperación. Publica las tres
+capacidades `listChanged`.
 Suscripciones a recursos, sampling, elicitation y otras llamadas
 iniciadas por el servidor quedan fuera de la primera versión.
 [Transporte MCP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
