@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"syscall"
 	"time"
 )
@@ -37,17 +36,5 @@ func lockDirectory(ctx context.Context, root *os.Root, check bool) (func(), erro
 			return nil, ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
-	}
-}
-
-// Cancel the Go driver and the inspector and compiler processes it started.
-func boundProcess(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
 	}
 }

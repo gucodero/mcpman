@@ -6,7 +6,7 @@ y los reúne en un servidor MCP Streamable HTTP.
 ## Uso
 
 Requiere Go 1.26 y una versión de netman que exponga el catálogo v1 mediante
-`netman mcp inspect`, como v0.13.0. Desde este repositorio, instala el comando
+`netman mcp inspect`, como v0.13.1. Desde este repositorio, instala el comando
 con `go install ./cmd/mcpman`. La publicación de salidas usa bloqueo de
 directorio en macOS, Linux y BSD.
 
@@ -122,14 +122,24 @@ expira. Usa tokens de corta duración. Con introspección, el proxy corta
 el acceso en la siguiente petición de un token inactivo.
 
 Termina TLS en un frontal que preserve las rutas del montaje y de los
-metadatos, y restringe el listener HTTP al frontal. Proxy y proyectos
-operan como un único recurso OAuth. Mantén los proyectos privados, con
-destinos HTTPS en el manifiesto y con el mismo recurso público en sus
-verificadores. Cada proyecto autoriza al usuario con sus propias reglas.
+metadatos, y restringe el listener HTTP al frontal.
 Un token nuevo y válido del mismo principal (emisor, actor y tenant)
 conserva el ID de sesión del cliente. Cada proyecto renegocia su enlace
 upstream en el siguiente salto con el nuevo token. Las peticiones y
 streams vencen con el token que los autorizó.
+
+### Desplegar los proyectos netman
+
+Opera el proxy y los proyectos como un único recurso OAuth dentro de la
+misma frontera de confianza. Configura el mismo emisor en todos y asigna
+`OAuthConfig.Resource` con la URL pública del proxy
+(`https://mcp.example.com/mcp`) en el hook `NetmanMCP` de cada `cmd/mcp`.
+Usa esa misma URL en `MCPMAN_OAUTH_RESOURCE` y como audiencia de los
+tokens que emite el proveedor. Cada proyecto aplica su propia política `Authorize`.
+
+Mantén los backends privados, accesibles desde el proxy mediante controles
+de red o mTLS. Declara sus endpoints HTTPS internos en el manifiesto.
+Consulta la [condición de despliegue](doc/diseno.md#4-autorización-y-frontera-de-confianza).
 
 ## Ejecutar en modo de pruebas
 
@@ -159,6 +169,15 @@ Los avisos se agrupan y reflejan la visibilidad de esa credencial. Una
 sesión dura como máximo ocho horas y se cierra tras quince minutos sin
 peticiones. El proxy cierra sus enlaces upstream al terminar la sesión e
 intenta el DELETE upstream solo mientras disponga de una credencial vigente.
+
+## Verificación
+
+El tramo 5 se verificó con `TestNetmanIntegration`, usando dos proyectos netman v0.13.1.
+La batería completa necesita acceso a los módulos Go y puertos de loopback.
+
+```sh
+go test -count=1 ./...
+```
 
 ## Licencia
 

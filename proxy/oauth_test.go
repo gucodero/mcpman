@@ -3,15 +3,11 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/rsa"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
-	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +20,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/gucodero/mcpman/internal/mcptest"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -41,26 +38,12 @@ type testIssuer struct {
 
 func oauthIssuer(t *testing.T, listener bool) *testIssuer {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := mcptest.NewRSAKey(t)
 	i := &testIssuer{key: key, url: "https://issuer.example"}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/jwks":
-			if r.Header.Get("Authorization") != "" {
-				t.Error("JWKS recibió una credencial")
-			}
-			keys := []map[string]string{}
-			if !i.revoked.Load() {
-				keys = append(keys, map[string]string{
-					"kid": "test", "kty": "RSA", "use": "sig", "alg": "RS256",
-					"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
-					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
-				})
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+			mcptest.ServeJWKS(t, w, r, key, "test", i.revoked.Load())
 		case "/introspect":
 			id, secret, ok := r.BasicAuth()
 			if !ok || id != "proxy" || secret != "clave-de-prueba" || r.FormValue("token_type_hint") != "access_token" {
@@ -78,25 +61,13 @@ func oauthIssuer(t *testing.T, listener bool) *testIssuer {
 		}
 	})
 	if listener {
-		server := oauthTLSServer(t, handler)
+		server := mcptest.StartTLS(t, handler)
 		i.url = server.URL
 		i.client = restrictedHTTP(server.Client().Transport)
 	} else {
 		i.client = restrictedHTTP(inProcess(handler))
 	}
 	return i
-}
-
-func oauthTLSServer(t *testing.T, handler http.Handler) *httptest.Server {
-	t.Helper()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listener HTTPS loopback: %v", err)
-	}
-	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
-	server.StartTLS()
-	t.Cleanup(server.Close)
-	return server
 }
 
 func (i *testIssuer) mount(t *testing.T) *oauthMount {
@@ -120,13 +91,7 @@ func (i *testIssuer) claims() tokenClaims {
 
 func (i *testIssuer) sign(t *testing.T, claims tokenClaims, typ string, alg jwt.SigningMethod, key any) string {
 	t.Helper()
-	token := jwt.NewWithClaims(alg, claims)
-	token.Header["typ"], token.Header["kid"] = typ, "test"
-	raw, err := token.SignedString(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
+	return mcptest.Sign(t, claims, typ, "test", alg, key)
 }
 
 func TestOAuthMetadataAndValidation(t *testing.T) {
@@ -193,10 +158,7 @@ func TestOAuthMetadataAndValidation(t *testing.T) {
 	c := i.claims()
 	check(t, []string{"Bearer " + i.sign(t, c, "at+jwt", jwt.SigningMethodRS384, i.key)}, 401, "invalid_token")
 	check(t, []string{"Bearer " + i.sign(t, c, "JWT", jwt.SigningMethodRS256, i.key)}, 401, "invalid_token")
-	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	otherKey := mcptest.NewRSAKey(t)
 	check(t, []string{"Bearer " + i.sign(t, c, "at+jwt", jwt.SigningMethodRS256, otherKey)}, 401, "invalid_token")
 	c.Scope = "read"
 	check(t, []string{"Bearer " + i.sign(t, c, "at+jwt", jwt.SigningMethodRS256, i.key)}, 403, "insufficient_scope")
@@ -234,7 +196,7 @@ func oauthSessions(t *testing.T, listener bool) {
 	outsideHandler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { outside.Add(1) })
 	outsideURL := "https://outside.example"
 	if listener {
-		server := oauthTLSServer(t, outsideHandler)
+		server := mcptest.StartTLS(t, outsideHandler)
 		outsideURL = server.URL
 	}
 	type handshake struct {
@@ -293,7 +255,7 @@ func oauthSessions(t *testing.T, listener bool) {
 			handler.ServeHTTP(w, r)
 		})
 		if listener {
-			upstream := oauthTLSServer(t, checked)
+			upstream := mcptest.StartTLS(t, checked)
 			endpoints[prefix] = upstream.URL + "/mcp"
 			transports[prefix] = upstream.Client().Transport
 		} else {

@@ -283,7 +283,7 @@ Con introspección, un token inactivo recibe 401 en la siguiente petición.
   del servidor vivo. No hace falta exportar guards, hooks, reglas de
   scopes ni bindings adicionales.
 - Documentar el despliegue privado con `OAuthConfig.Resource`
-  compartido y verificarlo con v0.13.0. Si se necesita fijar
+  compartido y verificarlo con v0.13.1. Si se necesita fijar
   operaciones dinámicas, añadir una declaración estática inspeccionable
   y pruebas de paridad con lo publicado. Versionar el catálogo si
   cambia su contrato de forma incompatible.
@@ -298,7 +298,10 @@ Cada tramo entra como un PR pequeño a `main`.
 | 2. Generación y despacho | Compilar un binario desde salidas fijadas. Con dos servidores de prueba, verificar nombres iguales bajo prefijos distintos, tools, prompts, recursos y plantillas con escapes y query, y preservación de resultados MCP. |
 | 3. OAuth y sesiones | Verificar PRM y desafío, emisor y audiencia incorrectos, expiración, revocación, falta de scopes y aislamiento de actores y tenants. Comprobar que solo el destino permitido recibe el mismo bearer y que el proyecto aplica su política actual. |
 | 4. Operación | Probar paginación en ambos saltos, cursores inválidos, notificaciones filtradas, expiración de sesión, cancelación, límites y caída/recuperación de un proyecto sin impedir el uso del otro. Una llamada interrumpida que pudo escribir no se duplica. |
-| 5. Integración real | Usar `go run github.com/gucodero/netman/cmd/netman@v0.13.0 init -dir <dir> <modulo>` dos veces con módulos distintos, fijar netman v0.13.0 en ambos, añadir structs y configurar OAuth y políticas diferentes. Generar y arrancar solo sus `cmd/mcp`. Inspeccionar y construir el proxy, listar por usuario, ejecutar la ruta de saludo y los structs, leer una plantilla expandida y comprobar una llamada denegada. Apagar un upstream y repetir contra el sano. |
+| 5. Integración real | Usar `go run github.com/gucodero/netman/cmd/netman@v0.13.1 init -dir <dir> <modulo>` dos veces con módulos distintos, fijar netman v0.13.1 en ambos, añadir structs y configurar OAuth y políticas diferentes. Generar y arrancar solo sus `cmd/mcp`. Inspeccionar y construir el proxy, listar por usuario, ejecutar la ruta de saludo y los structs, leer una plantilla expandida y comprobar una llamada denegada. Apagar un upstream y repetir contra el sano. |
+
+El tramo 5 se verificó con `TestNetmanIntegration`, usando dos proyectos netman v0.13.1.
+Los cinco tramos del plan de implementación están completos.
 
 ## 7. Retiro de B y C en netman
 
