@@ -3,12 +3,17 @@
 Fija los catálogos MCP de varios proyectos [netman](https://github.com/gucodero/netman)
 y los reúne en un servidor MCP Streamable HTTP.
 
+Consulta el [registro de cambios](CHANGELOG.md).
+
 ## Uso
 
-Requiere Go 1.26 y una versión de netman que exponga el catálogo v1 mediante
-`netman mcp inspect`, como v0.13.1. Desde este repositorio, instala el comando
-con `go install ./cmd/mcpman`. La publicación de salidas usa bloqueo de
+Requiere Go 1.26 y netman v0.13.1 o posterior con soporte para el catálogo v1
+mediante `netman mcp inspect`. La publicación de salidas usa bloqueo de
 directorio en macOS, Linux y BSD.
+
+```sh
+go install github.com/gucodero/mcpman/cmd/mcpman@latest
+```
 
 En el directorio del proxy, inicializa el módulo y ajusta el manifiesto de
 ejemplo para apuntar a tus proyectos.
@@ -22,9 +27,13 @@ embeber el lock, los catálogos y las tablas del proxy. La directiva
 `//go:embed` solo alcanza archivos de su directorio o de sus subdirectorios.
 `init` falla si `catalogos_embed.go` ya existe.
 
-Si instalaste `mcpman` desde un checkout local, `init` usa `v0.0.0` como
-versión de desarrollo. En el módulo del proxy, apunta esa dependencia a tu
-checkout con `go mod edit -replace=github.com/gucodero/mcpman=/ruta/a/mcpman`.
+Si instalaste `mcpman` con `@latest` o con una versión publicada, `init` fija en el `go.mod`
+del proxy la misma versión de `mcpman` que quedó instalada.
+
+Si instalaste `mcpman` desde un checkout local con `go install ./cmd/mcpman`,
+`init` usa `v0.0.0` como versión de desarrollo. En el módulo del proxy, apunta
+esa dependencia a tu checkout con
+`go mod edit -replace=github.com/gucodero/mcpman=/ruta/a/mcpman`.
 
 Un manifiesto con dos proyectos puede quedar así.
 
@@ -172,7 +181,7 @@ intenta el DELETE upstream solo mientras disponga de una credencial vigente.
 
 ## Verificación
 
-El tramo 5 se verificó con `TestNetmanIntegration`, usando dos proyectos netman v0.13.1.
+`TestNetmanIntegration` cubre la integración con dos proyectos netman v0.13.1.
 La batería completa necesita acceso a los módulos Go y puertos de loopback.
 
 ```sh
